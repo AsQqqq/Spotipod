@@ -1,12 +1,12 @@
-#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
-
-//! SpotiPod window: the iPod Classic page (ui/ipod.html) in a webview, driven by the backend.
+//! SpotiPod window: the iPod Classic page (ui/ipod.html) in a webview, driven by the backend,
+//! plus the menu bar Click Wheel popover (ui/wheel.html).
 
 mod backend;
+mod login_item;
 #[cfg(target_os = "macos")]
 mod macos_menu;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use wry::http::{Response, header::CONTENT_TYPE};
 use std::fs;
@@ -14,15 +14,37 @@ use std::fs;
 use backend::Cmd;
 use spotipod_core::{Config, Paths};
 use tao::{
-    dpi::LogicalSize,
+    dpi::{LogicalPosition, LogicalSize},
     event::{Event, WindowEvent},
-    event_loop::{ControlFlow, EventLoopBuilder},
-    window::WindowBuilder,
+    event_loop::{ControlFlow, EventLoopBuilder, EventLoopWindowTarget},
+    window::{Window, WindowBuilder},
 };
+#[cfg(target_os = "macos")]
+use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS, EventLoopWindowTargetExtMacOS};
 use wry::WebViewBuilder;
 use wry::PageLoadEvent;
 
 const PAGE: &str = include_str!("../ui/ipod.html");
+/// Click Wheel popover template; gets the styles and wheel markup of `PAGE` (see `wheel_page`).
+const WHEEL_PAGE: &str = include_str!("../ui/wheel.html");
+/// Marks the Click Wheel markup in ipod.html that the popover reuses.
+const WHEEL_START: &str = "<!-- @wheel:start -->";
+const WHEEL_END: &str = "<!-- @wheel:end -->";
+/// Click Wheel popover window size, logical points.
+pub(crate) const POPOVER_SIZE: f64 = 224.0;
+/// A status item click right after the popover lost focus (that click) only closes it.
+const POPOVER_REOPEN_GUARD: Duration = Duration::from_millis(300);
+
+/// User events handled by the event loop itself.
+const QUIT_EVENT: &str = "__quit__";
+pub(crate) const SHOW_MAIN_EVENT: &str = "__show_main__";
+/// `__tray_toggle__:<x>:<y>`, the popover's top-left corner.
+pub(crate) const TRAY_TOGGLE_EVENT: &str = "__tray_toggle__";
+const CLOSE_WINDOW_EVENT: &str = "__close_window__";
+const HIDE_WHEEL_EVENT: &str = "__hide_wheel__";
+const WHEEL_READY_EVENT: &str = "__wheel_ready__";
+/// The menu bar item's "Launch at Login" entry.
+pub(crate) const TOGGLE_LAUNCH_AT_LOGIN_EVENT: &str = "__toggle_launch_at_login__";
 /// Waits this long for a clean stop (cache save, Connect unregister) on close.
 const QUIT_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -37,6 +59,68 @@ const WINDOW_HEIGHT: f64 = 764.0;
 enum WindowCommand {
     ResizeWindow { scale: f64 },
     SetUiScale { scale: f64 },
+    /// The window's close button: hide to the menu bar, keep running.
+    CloseWindow,
+}
+
+/// Commands from the Click Wheel popover that are not backend commands.
+#[derive(serde::Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+enum WheelCommand {
+    WheelReady,
+    ShowMain,
+    HideWheel,
+}
+
+/// The popover page: `ui/wheel.html` with the main page's whole stylesheet and its Click
+/// Wheel markup spliced in, so the popover always looks like the configured iPod.
+fn wheel_page() -> String {
+    let css = between(PAGE, "<style>", "</style>").unwrap_or_else(|| {
+        log::error!("ipod.html has no <style> block");
+        ""
+    });
+    let wheel = between(PAGE, WHEEL_START, WHEEL_END).unwrap_or_else(|| {
+        log::error!("ipod.html has no Click Wheel markers");
+        ""
+    });
+    WHEEL_PAGE
+        .replace("/*@ipod-css*/", css)
+        .replace("<!--@ipod-wheel-->", wheel)
+}
+
+fn between<'a>(text: &'a str, start: &str, end: &str) -> Option<&'a str> {
+    let from = text.find(start)? + start.len();
+    let to = from + text[from..].find(end)?;
+    Some(&text[from..to])
+}
+
+/// Parses `:<x>:<y>` after `TRAY_TOGGLE_EVENT`.
+fn popover_origin(rest: &str) -> Option<LogicalPosition<f64>> {
+    let mut parts = rest.strip_prefix(':')?.split(':');
+    let x = parts.next()?.parse().ok()?;
+    let y = parts.next()?.parse().ok()?;
+    Some(LogicalPosition::new(x, y))
+}
+
+/// Hides the main window; SpotiPod keeps running in the menu bar without a Dock icon.
+fn hide_main(window: &Window, target: &EventLoopWindowTarget<String>) {
+    window.set_visible(false);
+    #[cfg(target_os = "macos")]
+    target.set_activation_policy_at_runtime(ActivationPolicy::Accessory);
+    #[cfg(not(target_os = "macos"))]
+    let _ = target;
+}
+
+fn show_main(window: &Window, target: &EventLoopWindowTarget<String>) {
+    #[cfg(target_os = "macos")]
+    {
+        target.set_activation_policy_at_runtime(ActivationPolicy::Regular);
+        set_dock_icon();
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = target;
+    window.set_visible(true);
+    window.set_focus();
 }
 
 fn saved_ui_scale() -> f64 {
@@ -86,9 +170,17 @@ fn main() -> wry::Result<()> {
         .expect("logger");
     let initial_scale = saved_ui_scale();
 
-    let event_loop = EventLoopBuilder::<String>::with_user_event().build();
+    // Started by the login item: only the menu bar icon, no window and no Dock icon.
+    let start_hidden = login_item::launched_at_login();
+    login_item::refresh();
+
+    #[allow(unused_mut)]
+    let mut event_loop = EventLoopBuilder::<String>::with_user_event().build();
     #[cfg(target_os = "macos")]
     {
+        if start_hidden {
+            event_loop.set_activation_policy(ActivationPolicy::Accessory);
+        }
         set_dock_icon();
         macos_menu::install(event_loop.create_proxy());
     }
@@ -105,6 +197,7 @@ fn main() -> wry::Result<()> {
             .with_resizable(false)
             .with_decorations(false)
             .with_transparent(true)
+            .with_visible(!start_hidden)
             .build(&event_loop)
             .expect("window")
     );
@@ -183,6 +276,10 @@ fn main() -> wry::Result<()> {
                     }
                     return;
                 }
+                Ok(WindowCommand::CloseWindow) => {
+                    _ = quit_proxy.send_event(CLOSE_WINDOW_EVENT.to_string());
+                    return;
+                }
                 Err(_) => {}
             }
 
@@ -195,7 +292,7 @@ fn main() -> wry::Result<()> {
                 return;
             }
             if body.contains("quit") {
-                _ = quit_proxy.send_event("__quit__".to_string());
+                _ = quit_proxy.send_event(QUIT_EVENT.to_string());
                 return;
             }
 
@@ -223,6 +320,42 @@ fn main() -> wry::Result<()> {
 
     #[cfg(not(target_os = "linux"))]
     let webview = builder.build(&window)?;
+
+    // Menu bar Click Wheel popover: hidden until the status item is clicked.
+    let tray_window = WindowBuilder::new()
+        .with_title("SpotiPod Click Wheel")
+        .with_inner_size(LogicalSize::new(POPOVER_SIZE, POPOVER_SIZE))
+        .with_resizable(false)
+        .with_decorations(false)
+        .with_transparent(true)
+        .with_always_on_top(true)
+        .with_visible(false)
+        .build(&event_loop)
+        .expect("click wheel window");
+    tray_window.set_visible_on_all_workspaces(true);
+
+    let wheel_tx = tx.clone();
+    let wheel_proxy = proxy.clone();
+    let tray_webview = WebViewBuilder::new()
+        .with_html(wheel_page())
+        .with_background_color((0, 0, 0, 0))
+        .with_ipc_handler(move |req| {
+            let body = req.body();
+            let event = match serde_json::from_str::<WheelCommand>(body) {
+                Ok(WheelCommand::WheelReady) => WHEEL_READY_EVENT,
+                Ok(WheelCommand::ShowMain) => SHOW_MAIN_EVENT,
+                Ok(WheelCommand::HideWheel) => HIDE_WHEEL_EVENT,
+                Err(_) => {
+                    match serde_json::from_str::<Cmd>(body) {
+                        Ok(cmd) => _ = wheel_tx.send(cmd),
+                        Err(e) => log::warn!("bad wheel command {body}: {e}"),
+                    }
+                    return;
+                }
+            };
+            _ = wheel_proxy.send_event(event.to_string());
+        })
+        .build(&tray_window)?;
     #[cfg(target_os = "linux")]
     let webview = {
         use tao::platform::unix::WindowExtUnix;
@@ -230,43 +363,104 @@ fn main() -> wry::Result<()> {
         builder.build_gtk(window.default_vbox().expect("gtk vbox"))?
     };
 
-    event_loop.run(move |event, _, control_flow| {
+    let main_id = window.id();
+    let tray_id = tray_window.id();
+    // Latest `state` message, replayed to the popover when its page loads.
+    let mut last_state: Option<String> = None;
+    let mut tray_hidden_at: Option<Instant> = None;
+
+    event_loop.run(move |event, target, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
             Event::UserEvent(msg) => {
-                if msg == "__page_loaded__" {
-                    let _ = ipc_tx_for_loop.send(Cmd::Ready);
+                match msg.as_str() {
+                    "__page_loaded__" => {
+                        let _ = ipc_tx_for_loop.send(Cmd::Ready);
+                        return;
+                    }
+                    WHEEL_READY_EVENT => {
+                        if let Some(state) = &last_state {
+                            send_to_page(&tray_webview, state);
+                        }
+                        return;
+                    }
+                    SHOW_MAIN_EVENT => {
+                        tray_window.set_visible(false);
+                        show_main(&window, target);
+                        return;
+                    }
+                    CLOSE_WINDOW_EVENT => {
+                        hide_main(&window, target);
+                        return;
+                    }
+                    HIDE_WHEEL_EVENT => {
+                        tray_window.set_visible(false);
+                        return;
+                    }
+                    TOGGLE_LAUNCH_AT_LOGIN_EVENT => {
+                        let enabled = !login_item::is_enabled();
+                        _ = ipc_tx_for_loop.send(Cmd::SetLaunchAtLogin { enabled });
+                        return;
+                    }
+                    QUIT_EVENT => {
+                        tray_window.set_visible(false);
+                        window.set_visible(false);
+                        _ = tx.send(Cmd::Quit);
+                        _ = done.recv_timeout(QUIT_TIMEOUT);
+                        *control_flow = ControlFlow::Exit;
+                        return;
+                    }
+                    _ => {}
+                }
+
+                if let Some(rest) = msg.strip_prefix(TRAY_TOGGLE_EVENT) {
+                    let just_closed =
+                        tray_hidden_at.is_some_and(|at| at.elapsed() < POPOVER_REOPEN_GUARD);
+                    if tray_window.is_visible() || just_closed {
+                        tray_window.set_visible(false);
+                    } else if let Some(origin) = popover_origin(rest) {
+                        tray_window.set_outer_position(origin);
+                        tray_window.set_visible(true);
+                        tray_window.set_focus();
+                    }
                     return;
                 }
-                let js = format!("window.ipod && ipod.receive({msg})");
-                if let Err(e) = webview.evaluate_script(&js) {
-                    log::warn!("ui update failed: {e}");
-                } else {
-                    log::info!("eval ok");
+
+                send_to_page(&webview, &msg);
+                // The popover only needs playback and appearance.
+                if msg.contains("\"type\":\"state\"") {
+                    send_to_page(&tray_webview, &msg);
+                    last_state = Some(msg.clone());
                 }
 
                 if msg.contains("drag_window") {
                     _ = window.drag_window();
                 }
-
-                if msg == "__quit__" {
-                    window.set_visible(false);
-                    _ = tx.send(Cmd::Quit);
-                    _ = done.recv_timeout(QUIT_TIMEOUT);
-                    *control_flow = ControlFlow::Exit;
-                    return;
+            }
+            Event::WindowEvent {
+                window_id,
+                event: WindowEvent::Focused(false),
+                ..
+            } if window_id == tray_id => {
+                if tray_window.is_visible() {
+                    tray_window.set_visible(false);
+                    tray_hidden_at = Some(Instant::now());
                 }
             }
             Event::WindowEvent {
+                window_id,
                 event: WindowEvent::CloseRequested,
                 ..
-            } => {
-                window.set_visible(false);
-                _ = tx.send(Cmd::Quit);
-                _ = done.recv_timeout(QUIT_TIMEOUT);
-                *control_flow = ControlFlow::Exit;
-            }
+            } if window_id == main_id => hide_main(&window, target),
             _ => {}
         }
     })
+}
+
+/// Delivers a backend message to a page's `ipod.receive`.
+fn send_to_page(webview: &wry::WebView, msg: &str) {
+    let js = format!("window.ipod && ipod.receive({msg})");
+    if let Err(e) = webview.evaluate_script(&js) {
+        log::warn!("ui update failed: {e}");
+    }
 }

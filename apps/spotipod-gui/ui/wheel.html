@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>SpotiPod Click Wheel</title>
+    <!-- The whole ipod.html stylesheet is spliced in here by main.rs, so the wheel,
+         shell colors and light/dark mode always match the main window. -->
+    <style>/*@ipod-css*/</style>
+    <style>
+        /* Menu bar popover: the lower part of the iPod face with only the Click Wheel. */
+        html, body { width: 100%; height: 100%; min-height: 0; margin: 0; overflow: hidden; background: transparent !important; }
+        body { display: block; }
+        .wheel-face.ipod-container.svelte-4kg78n {
+            position: absolute;
+            left: 50%;
+            top: 50%;
+            width: 400px;
+            height: 400px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            transform: translate(-50%, -50%) scale(0.54);
+            transform-origin: center;
+        }
+        .wheel-face .click-wheel.svelte-nz296x.svelte-nz296x { top: 0; margin: 0; }
+        /* Like feedback: a heart over the center button for a moment. */
+        #like-flash {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            z-index: 3;
+            width: 46px;
+            height: 40px;
+            transform: translate(-50%, -50%) scale(0.8);
+            opacity: 0;
+            pointer-events: none;
+            transition: opacity 0.15s ease-out, transform 0.15s ease-out;
+        }
+        #like-flash.show { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+        #like-flash path { fill: var(--wheel-icon-fill, #a3a3a3); stroke: var(--wheel-icon-fill, #a3a3a3); stroke-width: 1.5; }
+        #like-flash.removed path { fill: transparent; }
+    </style>
+</head>
+<body>
+    <div class="ipod-container svelte-4kg78n wheel-face">
+        <!--@ipod-wheel-->
+    </div>
+<script>
+'use strict';
+// Menu bar Click Wheel: the same buttons and ring as the iPod's Now Playing screen.
+// Commands go to Rust over window.ipc; `state` comes back through ipod.receive.
+
+const STEP_DEG = 15;       // wheel rotation per step (as in ipod.html)
+const VOLUME_STEP = 2;     // percent per wheel step (as in ipod.html)
+const HOLD_REMOTE = 1500;  // ignore remote volume this long after a local change
+const LONG_PRESS = 600;    // hold the center button this long to like / unlike (as in ipod.html)
+const HOLD_LIKE = 5000;    // keep the local like state until Spotify confirms it
+const FLASH_MS = 1000;     // heart shown after a like / unlike
+
+const $ = id => document.getElementById(id);
+const send = msg => window.ipc && window.ipc.postMessage(JSON.stringify(msg));
+
+const S = { phase: 'starting', settings: {}, playback: { volume: 0 } };
+let localVolume = null, localVolumeAt = -Infinity;
+let localLike = null;      // { uri, liked, at } after a long press
+let selectTimer = null, selectLongPressed = false, flashTimer = null;
+
+// Mirrors the SpotiPod appearance settings onto <html data-*>, like ipod.html.
+function applyTheme() {
+    const s = S.settings || {};
+    const el = document.documentElement;
+    el.dataset.mode = s.theme_mode || 'auto';
+    el.dataset.shell = s.shell || 'silver';
+    el.dataset.screen = s.screen || 'classic';
+    el.dataset.accent = s.accent || 'graphite';
+}
+
+function receive(msg) {
+    if (msg.type !== 'state') return;
+    const p = msg.playback || { volume: 0 };
+    if (localVolume !== null && performance.now() - localVolumeAt < HOLD_REMOTE) p.volume = localVolume;
+    else localVolume = null;
+    const now = performance.now();
+    if (localLike && p.track && p.track.uri === localLike.uri && now - localLike.at < HOLD_LIKE && p.liked !== localLike.liked) p.liked = localLike.liked;
+    else localLike = null;
+    S.phase = msg.phase;
+    S.settings = msg.settings || {};
+    S.playback = p;
+    applyTheme();
+}
+
+function input(fn) {
+    return e => { e.preventDefault(); if (S.phase === 'ready') fn(e); };
+}
+
+// Wheel = volume, as on Now Playing: the value moves at once, Spotify follows.
+function changeVolume(steps) {
+    const current = localVolume !== null ? localVolume : (S.playback.volume || 0);
+    const v = Math.max(0, Math.min(100, current + steps * VOLUME_STEP));
+    localVolume = v;
+    localVolumeAt = performance.now();
+    send({ cmd: 'volume', value: v });
+}
+
+$('btn-menu').addEventListener('click', e => { e.preventDefault(); send({ cmd: 'show_main' }); });
+$('btn-playpause').addEventListener('click', input(() => send({ cmd: 'play_pause' })));
+// Center button: click = play / pause, long press = like / unlike the playing track.
+const flash = document.createElement('div');
+flash.id = 'like-flash';
+flash.innerHTML = '<svg viewBox="0 0 16 14" width="46" height="40"><path d="M8 13 1.2 6.7A3.7 3.7 0 0 1 8 1.9a3.7 3.7 0 0 1 6.8 4.8z"></path></svg>';
+$('wheel').appendChild(flash);
+
+function toggleLike() {
+    const p = S.playback;
+    if (S.phase !== 'ready' || !p.track || typeof p.liked !== 'boolean') return false;
+    const liked = !p.liked;
+    send({ cmd: 'toggle_like' });
+    localLike = { uri: p.track.uri, liked, at: performance.now() };
+    S.playback = { ...p, liked };
+    flash.classList.toggle('removed', !liked);
+    flash.classList.add('show');
+    clearTimeout(flashTimer);
+    flashTimer = setTimeout(() => flash.classList.remove('show'), FLASH_MS);
+    return true;
+}
+const cancelSelectPress = () => clearTimeout(selectTimer);
+$('btn-select').addEventListener('pointerdown', () => {
+    selectLongPressed = false;
+    cancelSelectPress();
+    selectTimer = setTimeout(() => { selectLongPressed = toggleLike(); }, LONG_PRESS);
+});
+['pointerup', 'pointerleave', 'pointercancel'].forEach(ev => $('btn-select').addEventListener(ev, cancelSelectPress));
+$('btn-select').addEventListener('click', input(() => {
+    // The release of a long press is not a click.
+    if (selectLongPressed) { selectLongPressed = false; return; }
+    send({ cmd: 'play_pause' });
+}));
+$('btn-forward').addEventListener('click', input(() => send({ cmd: 'next' })));
+$('btn-back').addEventListener('click', input(() => send({ cmd: 'prev' })));
+
+// Click Wheel: drag around the ring.
+const ring = $('ring');
+let dragging = false, lastAngle = 0, acc = 0;
+function angle(e) {
+    const r = ring.getBoundingClientRect();
+    const a = Math.atan2(e.clientY - (r.top + r.height / 2), e.clientX - (r.left + r.width / 2)) * 180 / Math.PI;
+    return a < 0 ? a + 360 : a;
+}
+ring.addEventListener('pointerdown', e => {
+    dragging = true;
+    ring.setPointerCapture(e.pointerId);
+    lastAngle = angle(e);
+    acc = 0;
+});
+ring.addEventListener('pointermove', e => {
+    if (!dragging) return;
+    const a = angle(e);
+    let d = a - lastAngle;
+    if (d > 180) d -= 360; else if (d < -180) d += 360;
+    lastAngle = a;
+    acc += d;
+    const steps = Math.trunc(acc / STEP_DEG);
+    if (steps) {
+        acc -= steps * STEP_DEG;
+        if (S.phase === 'ready') changeVolume(steps);
+    }
+});
+const endDrag = () => { dragging = false; };
+ring.addEventListener('pointerup', endDrag);
+ring.addEventListener('pointercancel', endDrag);
+
+// Mouse wheel / trackpad = rotation.
+let wheelAcc = 0;
+window.addEventListener('wheel', input(e => {
+    wheelAcc += e.deltaY;
+    const steps = Math.trunc(wheelAcc / 40);
+    if (steps) { wheelAcc -= steps * 40; changeVolume(steps); }
+}), { passive: false });
+
+// Keyboard, as in ipod.html; Escape closes the popover.
+window.addEventListener('keydown', e => {
+    if (e.key === 'Escape') { e.preventDefault(); send({ cmd: 'hide_wheel' }); return; }
+    if (S.phase !== 'ready') return;
+    switch (e.key) {
+    case ' ': e.preventDefault(); send({ cmd: 'play_pause' }); break;
+    case 'ArrowLeft': e.preventDefault(); send({ cmd: 'prev' }); break;
+    case 'ArrowRight': e.preventDefault(); send({ cmd: 'next' }); break;
+    case 'ArrowUp': e.preventDefault(); changeVolume(1); break;
+    case 'ArrowDown': e.preventDefault(); changeVolume(-1); break;
+    }
+});
+document.addEventListener('contextmenu', e => e.preventDefault());
+
+window.ipod = { receive };
+send({ cmd: 'wheel_ready' });
+</script>
+</body>
+</html>

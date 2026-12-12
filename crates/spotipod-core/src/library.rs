@@ -27,7 +27,7 @@ use crate::{
     cache::{LibraryCache, REFRESH_EVERY},
     error::{CoreError, Result},
     model::{Album, Page, Playlist, Track},
-    proto::collection2v2::{PageRequest, PageResponse},
+    proto::collection2v2::{CollectionItem, PageRequest, PageResponse, WriteRequest},
     telemetry,
 };
 
@@ -220,6 +220,34 @@ impl Library {
 
     fn liked_uri(&self) -> String {
         format!("spotify:user:{}:collection", self.session.username())
+    }
+
+    /// Adds a track to Liked Songs (`liked`) or removes it, then updates the cached list.
+    pub async fn set_liked(&self, track_uri: &str, liked: bool) -> Result<()> {
+        let mut item = CollectionItem::new();
+        item.uri = track_uri.to_owned();
+        item.is_removed = !liked;
+        if liked {
+            item.added_at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i32);
+        }
+        let mut req = WriteRequest::new();
+        req.username = self.session.username();
+        req.set = COLLECTION_SET.into();
+        req.items.push(item);
+        self.collection_request("/collection/v2/write", &req).await?;
+
+        let liked_uri = self.liked_uri();
+        let mut cache = self.cache.lock().unwrap();
+        if let Some(list) = cache.lists.get_mut(&liked_uri) {
+            list.retain(|uri| uri != track_uri);
+            if liked {
+                // Liked Songs are newest first.
+                list.insert(0, track_uri.to_owned());
+            }
+        }
+        Ok(())
     }
 
     /// All items of a playlist. The playlist service returns a window of the list per
