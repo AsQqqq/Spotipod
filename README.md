@@ -31,23 +31,14 @@ This isn't just another music player skin. It's an attempt to recreate the feeli
 
 ---
 
-## Roadmap
-
-SpotiPod is constantly evolving. Here are some of the features and improvements planned for future releases.
-
-- [X] **Local Music Support** — Play local audio files directly through SpotiPod, without requiring Spotify.
-- [ ] **Additional Music Platforms** — Expand beyond Spotify and local music files by adding support for other music websites and platforms.
-- [ ] **Automatic Updates for Windows and Linux** — Extend the current macOS updater to download and install updates on Windows and Linux.
-
-This roadmap represents the current direction of development and may change over time.
-
----
-
 
 ## Features
 
 - **Classic iPod Interface** — A faithful recreation of the iconic iPod interface and its visual identity.
 - **Click Wheel Navigation** — Navigate through menus using the legendary wheel-inspired controls.
+- **Menu Bar Click Wheel** — Control playback from the menu bar with the same Click Wheel, in the shell and colors set in SpotiPod.
+- **Like with a Long Press** — Hold the center button to add the playing track to Liked Songs, hold it again to remove it.
+- **Launch at Login** — Start SpotiPod quietly in the menu bar when you log in (Settings or the menu bar icon's menu).
 - **Authentic Sound Effects** — Familiar Click Wheel sounds accompany navigation, recreating the original tactile experience.
 - **Spotify Integration** — Control Spotify playback and interact with your music library.
 - **Nostalgic Experience** — Rediscover the charm of the 2000s through a carefully recreated interface.

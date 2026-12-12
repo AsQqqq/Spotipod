@@ -2,7 +2,7 @@
 
 This guide explains how to set up the development environment, run SpotiPod, and build the GUI executable from source.
 
-> **Current verification status:** SpotiPod has been run locally on macOS using the development command below. A release build has not yet been verified, and Windows/Linux builds have not been tested. Cross-platform support should therefore be considered unverified.
+> **Current verification status:** SpotiPod has been run locally on macOS using the development command below. A release build has not yet been verified. SpotiPod targets macOS only.
 
 ## Prerequisites
 
@@ -102,21 +102,15 @@ The `.github/workflows/release.yml` workflow runs only when a commit is pushed t
 ```toml
 [platforms]
 macos = true
-windows = false
-linux = false
 ```
 
-Set a platform to `true` to build it. macOS produces a universal Intel/Apple Silicon `SpotiPod.app` bundle archive with a Dock icon; Windows and Linux produce x64 executable archives. The workflow skips the build if the configured version matches the latest published (non-draft, non-prerelease) GitHub release.
+SpotiPod is built for macOS only: the workflow produces a universal Intel/Apple Silicon `SpotiPod.app` bundle archive with a Dock icon. The workflow skips the build if the configured version matches the latest published (non-draft, non-prerelease) GitHub release.
 
-After all selected platform builds succeed, the workflow creates a Git tag named exactly after the configured version and attaches the archives to a **draft** GitHub release. Review and publish that draft manually. The macOS archive contains an unsigned `.app` bundle; Windows and Linux archives contain unsigned executables. Windows and Linux builds are not yet verified by the project maintainer.
-
-### Test a Windows build
-
-The **Build Windows executable** workflow can be started manually from the GitHub Actions tab. It builds the x64 Windows GUI executable with the icon from `assets/icon/windows.ico` and uploads it as the `SpotiPod-windows-x64` artifact. The executable uses the Windows GUI subsystem, so it does not open a terminal window. The workflow file must first be pushed to the default branch on GitHub; download the artifact from the completed workflow run.
+After all selected platform builds succeed, the workflow creates a Git tag named exactly after the configured version and attaches the archives to a **draft** GitHub release. Review and publish that draft manually. The macOS archive contains an unsigned `.app` bundle.
 
 ### In-app updates
 
-On macOS, SpotiPod checks GitHub for the latest published stable release at startup. When it finds a newer version, an **Update** item appears at the top of the main menu. You can also check from **Settings → Check for Updates**. Choosing **Install Update** downloads the macOS universal archive, verifies its GitHub SHA-256 digest when available, and restarts SpotiPod with the new executable. The directory containing the running executable must be writable. Draft releases are not visible to the updater; publish the draft before users can receive it. In-app installation is currently macOS-only; Windows and Linux support is on the README roadmap.
+On macOS, SpotiPod checks GitHub for the latest published stable release at startup. When it finds a newer version, an **Update** item appears at the top of the main menu. You can also check from **Settings → Check for Updates**. Choosing **Install Update** downloads the macOS universal archive, verifies its GitHub SHA-256 digest when available, and restarts SpotiPod with the new executable. The directory containing the running executable must be writable. Draft releases are not visible to the updater; publish the draft before users can receive it.
 
 ## Reproducible builds with Cargo.lock
 
@@ -140,9 +134,6 @@ Cargo will recreate the target/ directory on the next build.
 
 ### macOS
 macOS is the only platform currently tested locally. Wry uses the native WebKit webview on macOS, so a separate WebView runtime installation is generally not required.
-
-### Windows and Linux
-The project uses Tao and Wry, which are designed for cross-platform desktop applications. However, SpotiPod has not been tested on Windows or Linux. Additional platform-specific dependencies, configuration, or code changes may be needed before those builds work.
 
 ## Troubleshooting
 

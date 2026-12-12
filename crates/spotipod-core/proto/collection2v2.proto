@@ -23,3 +23,10 @@ message PageResponse {
     string next_page_token = 2;
     string sync_token = 3;
 }
+
+message WriteRequest {
+    string username = 1;
+    string set = 2;
+    repeated CollectionItem items = 3;
+    string client_update_id = 4;
+}

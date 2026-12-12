@@ -44,16 +44,6 @@ jobs:
                   "target": "x86_64-apple-darwin,aarch64-apple-darwin",
                   "asset_suffix": "macOS-universal.zip",
               },
-              "windows": {
-                  "os": "windows-latest",
-                  "target": "x86_64-pc-windows-msvc",
-                  "asset_suffix": "windows-x64.zip",
-              },
-              "linux": {
-                  "os": "ubuntu-22.04",
-                  "target": "x86_64-unknown-linux-gnu",
-                  "asset_suffix": "linux-x64.tar.gz",
-              },
           }
           matrix = [
               {"platform": platform, **runner}
@@ -102,18 +92,6 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Install Linux webview dependencies
-        if: matrix.platform == 'linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes \
-            libgtk-3-dev \
-            libwebkit2gtk-4.1-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            libasound2-dev \
-            patchelf
-
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -128,13 +106,6 @@ jobs:
           rustup target add "$intel_target" "$arm_target"
           cargo build --locked --release -p spotipod-gui --target "$intel_target"
           cargo build --locked --release -p spotipod-gui --target "$arm_target"
-
-      - name: Build Windows or Linux binary
-        if: matrix.platform != 'macos'
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-        run: cargo build --locked --release -p spotipod-gui --target "$TARGET"
 
       - name: Package macOS universal binary
         if: matrix.platform == 'macos'
@@ -207,28 +178,6 @@ jobs:
         run: |
           SPOTIPOD_DMG_OUT="dist/SpotiPod-${VERSION}-macOS-universal.dmg" \
             sh scripts/build-macos-dmg.sh
-
-      - name: Package Windows binary
-        if: matrix.platform == 'windows'
-        env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-          TARGET: ${{ matrix.target }}
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item "target/$env:TARGET/release/spotipod-gui.exe" dist/
-          Compress-Archive -Path dist/spotipod-gui.exe `
-            -DestinationPath "dist/SpotiPod-${env:VERSION}-windows-x64.zip"
-
-      - name: Package Linux binary
-        if: matrix.platform == 'linux'
-        env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-          TARGET: ${{ matrix.target }}
-        run: |
-          mkdir -p dist
-          cp "target/${TARGET}/release/spotipod-gui" dist/
-          tar -C dist -czf "dist/SpotiPod-${VERSION}-linux-x64.tar.gz" spotipod-gui
 
       - uses: actions/upload-artifact@v4
         with:

@@ -22,6 +22,8 @@ use spotipod_core::{
 };
 use tokio::sync::{Semaphore, mpsc};
 
+use crate::login_item;
+
 /// Tracks resolved per batch; the page asks for the next one while scrolling.
 const BATCH: usize = 200;
 /// Lists fetched in parallel by the background warm-up.
@@ -89,6 +91,12 @@ pub enum Cmd {
     SetSource {
         source: String,
     },
+    /// Like the current Spotify track, or remove the like (long press on Select).
+    ToggleLike,
+    /// Settings > Launch at Login and the menu bar item's menu.
+    SetLaunchAtLogin {
+        enabled: bool,
+    },
     /// Window closing: stop cleanly.
     #[serde(skip)]
     Quit,
@@ -132,6 +140,9 @@ struct Data {
     playlists: Vec<Playlist>,
     albums: Vec<Album>,
     liked: Option<String>,
+    /// URIs in Liked Songs, once loaded: the current track's like state.
+    liked_tracks: Option<HashSet<String>>,
+    launch_at_login: bool,
     /// Track lists by context URI.
     lists: HashMap<String, TrackList>,
     /// Local Music grouped into playlists (the last scan).
@@ -261,6 +272,7 @@ async fn run(mut rx: mpsc::UnboundedReceiver<Cmd>, sink: Sink) {
         d.settings = settings;
         d.ui_scale = ui_scale;
         d.last_source = last_source;
+        d.launch_at_login = login_item::is_enabled();
     });
 
     // The loading screen is already up; now auth.
@@ -472,9 +484,11 @@ async fn preload(ctx: &Ctx, library: &Library, liked_uri: Option<String>) {
     if let Some(liked) = liked_uri {
         ctx.data.lock().unwrap().liked = Some(liked.clone());
         let started = Instant::now();
-        if let Ok(count) = library.liked_count().await {
+        if let Ok(uris) = library.track_uris(&liked).await {
+            let count = uris.len() as u32;
             telemetry::load("boot", "liked count", count as usize, started);
             ctx.update(|d| {
+                d.liked_tracks = Some(uris.into_iter().collect());
                 d.about = Some(About {
                     songs: count,
                     company: spotipod_core::settings::COMPANY,
@@ -610,6 +624,7 @@ async fn handle(ctx: &Arc<Ctx>, sp: &mut Spotipod, cmd: Cmd) {
                     outputs: std::mem::take(&mut d.outputs),
                     settings: d.settings,
                     ui_scale: d.ui_scale,
+                    launch_at_login: d.launch_at_login,
                     ..Default::default()
                 };
             });
@@ -693,7 +708,85 @@ async fn handle(ctx: &Arc<Ctx>, sp: &mut Spotipod, cmd: Cmd) {
             ctx.update(|d| d.last_source = Some(source.clone()));
             ctx.report(sp.set_last_source(source));
         }
+        Cmd::ToggleLike => toggle_like(ctx, sp),
+        Cmd::SetLaunchAtLogin { enabled } => {
+            ctx.report(login_item::set_enabled(enabled));
+            ctx.update(|d| d.launch_at_login = login_item::is_enabled());
+        }
         Cmd::Quit => {}
+    }
+}
+
+/// Flips the current track in Liked Songs. Only Spotify tracks, and only once Liked
+/// Songs are loaded (the like state comes from that list).
+fn toggle_like(ctx: &Arc<Ctx>, sp: &Spotipod) {
+    let Some(track) = sp
+        .state()
+        .track
+        .filter(|t| t.uri.starts_with("spotify:track:"))
+    else {
+        return;
+    };
+    let uri = track.uri.clone();
+    let (library, liked_uri, liked, epoch) = {
+        let d = ctx.data.lock().unwrap();
+        let (Some(library), Some(set)) = (d.library.clone(), d.liked_tracks.as_ref()) else {
+            return;
+        };
+        (library, d.liked.clone(), set.contains(&uri), d.epoch)
+    };
+    let like = !liked;
+    let ctx = ctx.clone();
+    tokio::spawn(async move {
+        if ctx.report(library.set_liked(&uri, like).await).is_none() {
+            // The page showed the change at once; resend the real state.
+            ctx.update(|_| {});
+            return;
+        }
+        // Keep an open Liked Songs list in step (indices must match the page's copy).
+        let list_msg = {
+            let mut d = ctx.data.lock().unwrap();
+            if d.epoch != epoch {
+                return;
+            }
+            liked_uri.as_ref().and_then(|liked_uri| {
+                let list = d.lists.get_mut(liked_uri)?;
+                apply_like(list, &track, like);
+                Some(list.message(liked_uri, 0))
+            })
+        };
+        ctx.update(|d| {
+            if let Some(set) = d.liked_tracks.as_mut() {
+                if like {
+                    set.insert(uri.clone());
+                } else {
+                    set.remove(&uri);
+                }
+            }
+            if let Some(about) = d.about.as_mut() {
+                about.songs = if like { about.songs + 1 } else { about.songs.saturating_sub(1) };
+            }
+        });
+        if let Some(msg) = list_msg {
+            ctx.send(msg);
+        }
+        save_library(&library);
+    });
+}
+
+/// Liked Songs after a like (newest first) or an unlike of `track`.
+fn apply_like(list: &mut TrackList, track: &Track, like: bool) {
+    if let Some(index) = list.uris.iter().position(|uri| *uri == track.uri) {
+        list.uris.remove(index);
+        if index < list.next {
+            list.next -= 1;
+        }
+        list.tracks.retain(|t| t.uri != track.uri);
+    }
+    if like {
+        list.uris.insert(0, track.uri.clone());
+        list.tracks.insert(0, track.clone());
+        list.next += 1;
     }
 }
 
@@ -1520,6 +1613,7 @@ fn state_json(d: &Data) -> Value {
         },
         "settings": d.settings,
         "ui_scale": d.ui_scale,
+        "launch_at_login": d.launch_at_login,
         "last_source": d.last_source,
         "about": d.about.as_ref().map(|a| json!({
             "songs": a.songs,
@@ -1538,6 +1632,10 @@ fn state_json(d: &Data) -> Value {
             "position_ms": p.current_position_ms(),
             "volume": p.volume,
             "device": p.device,
+            // null: not a Spotify track, or Liked Songs not loaded yet.
+            "liked": p.track.as_ref().and_then(|t| {
+                d.liked_tracks.as_ref().map(|set| set.contains(&t.uri))
+            }),
         },
     })
 }
