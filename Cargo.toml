@@ -18,7 +18,6 @@ thiserror = "2"
 log = "0.4"
 env_logger = "0.11"
 directories = "6"
-anyhow = "1"
 
 [profile.release]
 lto = "thin"
