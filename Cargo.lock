@@ -6035,7 +6035,7 @@ dependencies = [
 
 [[package]]
 name = "spotipod-core"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "bytes",
  "directories",
@@ -6061,7 +6061,7 @@ dependencies = [
 
 [[package]]
 name = "spotipod-debug"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "eframe",
  "serde_json",
@@ -6070,7 +6070,7 @@ dependencies = [
 
 [[package]]
 name = "spotipod-gui"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "env_logger",
  "log",
